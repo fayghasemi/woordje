@@ -1,10 +1,11 @@
 import { db, requestPersistence } from './db.js';
 import { schedule, preview, fmtInterval, strength, newSrs, State, DAY, MIN } from './fsrs.js';
-import { lookup, parseInput, translateTerm, translateText, LANGS, RTL } from './lookup.js';
+import { lookup, parseInput, translateTerm, translateText, translateFull, LANGS, RTL } from './lookup.js';
+import { checkMany, checkSpelling, isFlagged, isKnownWord } from './spell.js';
 import { PACKS, BUILTIN_NOUNS } from './starter.js';
 import { icon } from './icons.js';
 
-const VERSION = '1.5.0';
+const VERSION = '1.6.0';
 
 // ───────────────────────── helpers ─────────────────────────
 const $ = (s, r = document) => r.querySelector(s);
@@ -116,6 +117,110 @@ function applyLookup(c, r) {
   c.examples = r.examples && r.examples.length ? r.examples : c.examples || [];
   c.status = 'ok';
   c.lang = S.settings.lang;
+  c.spellHint = r.hint || '';
+}
+
+// ───────────────────────── spelling ─────────────────────────
+// Every word you add is checked (typed, spoken, bulk, from Translate, or added offline).
+// Words from the built-in packs are already correct.
+const needsSpell = (c) => !c.spell && c.status !== 'pending' && !(c.tags || []).length;
+const flaggedCards = () => [...S.cards.values()].filter((c) => isFlagged(c.spell));
+let spellBusy = false, spellRetries = 0;
+
+async function checkSpellings() {
+  if (spellBusy) return;
+  spellBusy = true;
+  const recent = [];
+  try {
+    for (;;) {
+      if (!navigator.onLine) break;
+      const batch = [...S.cards.values()].filter(needsSpell).slice(0, 40).map((c) => ({ c, word: c.word }));
+      if (!batch.length) break;
+      const verdicts = await checkMany(batch.map(({ c, word }) => ({ text: word, hint: c.spellHint || '', known: isKnownWord(c.definitions) })));
+      const changed = [];
+      let failed = false;
+      batch.forEach(({ c, word }, i) => {
+        if (verdicts[i].status === 'unknown') { failed = true; return; } // try again later
+        const fresh = S.cards.get(c.id);
+        if (!fresh || fresh.word !== word || fresh.spell) return; // deleted, edited or decided meanwhile
+        fresh.spell = verdicts[i];
+        changed.push(fresh);
+        if (isFlagged(fresh.spell) && Date.now() - fresh.createdAt < 10 * MIN) recent.push(fresh);
+      });
+      if (changed.length) { await db.putCards(changed); softRefresh(); }
+      if (failed) {
+        if (spellRetries++ < 3) setTimeout(checkSpellings, 60000);
+        break;
+      }
+      spellRetries = 0;
+    }
+  } finally {
+    spellBusy = false;
+  }
+  const open = recent.filter((c) => S.cards.has(c.id) && isFlagged(c.spell));
+  if (!open.length || S.session) return;
+  if (open.length > 1) {
+    toast(`${open.length} new words may be misspelled`, { action: 'Review', ms: 9000, onAction: showFlagged });
+    return;
+  }
+  const [c] = open;
+  const s = c.spell.suggestions[0];
+  toast(s ? `Check the spelling of <b>${esc(c.word)}</b>` : `<b>${esc(c.word)}</b> may be misspelled`, {
+    action: s ? `Use “${s}”` : 'Review', ms: 9000, onAction: () => (s ? fixSpelling(c.id, s) : openDetail(c.id)),
+  });
+}
+
+function showFlagged() {
+  closeSheet();
+  S.words.filter = 'spell'; S.words.q = '';
+  if (S.tab === 'words') render(); else setTab('words');
+}
+
+/** Clears everything that was looked up for the old spelling, so it is fetched again. */
+function resetLookup(c) {
+  Object.assign(c, { plural: '', pos: '', alts: [], definitions: [], examples: [], translations: {}, tries: 0, xTries: 0, status: 'pending', spellHint: '' });
+  if (!c.userEdited) c.translation = '';
+}
+
+async function fixSpelling(id, suggestion) {
+  const c = S.cards.get(id); if (!c) return;
+  const { word } = parseInput(suggestion);
+  const n = norm(word);
+  const dup = [...S.cards.values()].find((x) => x.id !== id && norm(x.word) === n);
+  if (dup) { toast(`<b>${esc(dup.word)}</b> is already in your list`, { action: 'Open', onAction: () => openDetail(dup.id) }); return; }
+  if (c.spell && c.spell.status === 'maybe') c.article = ''; // belonged to the other word
+  resetLookup(c);
+  c.word = word;
+  c.spell = { status: 'ok', suggestions: [] };
+  await saveCard(c);
+  toast(`Changed to <b>${esc(word)}</b>`);
+  if (S.detailId === id) refreshDetail();
+  softRefresh();
+  processPending();
+}
+
+/** Warning box with suggestions. `fixAttrs(s)` gives the button attributes for one suggestion. */
+function spellBox(word, v, fixAttrs, extra = '') {
+  const title = v.status === 'wrong' ? `“${esc(word)}” doesn’t look like correct Dutch` : `Did you mean “${esc(v.suggestions[0])}”?`;
+  const text = v.status === 'wrong'
+    ? `${v.suggestions.length ? 'Did you mean one of these?' : 'Please check the spelling.'} The translation shown is only a guess.`
+    : `“${esc(word)}” may be a real word, but the translation shown may belong to the suggestion.`;
+  return `<div class="spell-box" role="alert">
+    <div class="spell-title">${icon('info', 18)}<b>${title}</b></div>
+    <p>${text}</p>
+    ${v.suggestions.length ? `<div class="spell-options">${v.suggestions.map((s, i) => `<button class="spell-option" ${fixAttrs(s)}><b lang="nl">${esc(s)}</b>${v.meanings && v.meanings[i] ? `<span ${dirAttr(S.settings.lang)}>${esc(v.meanings[i])}</span>` : ''}</button>`).join('')}</div>` : ''}
+    ${extra}
+  </div>`;
+}
+
+/** Adds what each suggestion means, so it is easy to pick the right one. */
+async function addMeanings(v) {
+  if (!v.suggestions.length) return v;
+  try {
+    const lines = (await translateText(v.suggestions.join('\n'), 'nl', S.settings.lang)).split('\n').map((x) => x.trim());
+    if (lines.length === v.suggestions.length) return { ...v, meanings: lines };
+  } catch {}
+  return v;
 }
 
 // second translation language helpers
@@ -144,9 +249,10 @@ async function processPending() {
         // second language (e.g. Persian) for words that don't have it yet
         const x = [...S.cards.values()].find(needsExtra);
         if (!x) break;
-        const l = S.settings.lang2;
+        const l = S.settings.lang2, asked = x.word;
         try {
           const t = await translateTerm(x.word, x.article, l);
+          if (x.word !== asked || !S.cards.has(x.id)) continue; // corrected or deleted meanwhile
           x.translations = { ...(x.translations || {}), [l]: t };
         } catch {
           if (!navigator.onLine) break;
@@ -158,15 +264,16 @@ async function processPending() {
         await new Promise((r) => setTimeout(r, 250));
         continue;
       }
+      const asked = c.word;
       try {
         const r = await lookup((c.article ? c.article + ' ' : '') + c.word, S.settings.lang);
         const fresh = S.cards.get(c.id);
-        if (!fresh) continue;
+        if (!fresh || fresh.word !== asked) continue; // deleted or corrected meanwhile
         applyLookup(fresh, r);
         await saveCard(fresh);
       } catch (e) {
         const fresh = S.cards.get(c.id);
-        if (!fresh) continue;
+        if (!fresh || fresh.word !== asked) continue;
         if (!navigator.onLine) break;
         fresh.tries = (fresh.tries || 0) + 1;
         if (fresh.tries >= 2) fresh.status = fresh.translation ? 'ok' : 'failed';
@@ -178,6 +285,7 @@ async function processPending() {
   } finally {
     processing = false;
   }
+  checkSpellings();
 }
 
 // ───────────────────────── speech ─────────────────────────
@@ -513,6 +621,10 @@ function viewHome() {
       <div class="tile"><b>${c.known}</b><span>Known</span></div>
     </div>`}
 
+    ${flaggedCards().length ? `
+    <div class="notice notice-warn" data-action="show-flagged">
+      ${icon('info', 20)}<div><b>Check the spelling of ${flaggedCards().length} word${flaggedCards().length === 1 ? '' : 's'}</b><span>${esc(flaggedCards().slice(0, 3).map((c) => c.word).join(', '))}</span></div>${icon('chevron', 18)}
+    </div>` : ''}
     ${gh.token && ghLooksLost() ? `
     <div class="notice notice-danger">
       ${icon('info', 20)}<div><b>Words missing?</b><span>Your backup has ${gh.lastCount} words, this phone has ${S.cards.size}.</span></div>
@@ -585,6 +697,7 @@ function rowHtml(c) {
       <div class="row-main">
         <div class="row-word">${articleHtml(c.article)}<span>${esc(c.word)}</span>${c.starred ? icon('star', 14, 'star-on') : ''}</div>
         <div class="row-sub">${sub}</div>
+        ${isFlagged(c.spell) ? `<div class="row-spell">⚠ ${c.spell.suggestions[0] ? `Did you mean “${esc(c.spell.suggestions[0])}”?` : 'Check the spelling'}</div>` : ''}
       </div>
       <div class="row-meta">
         <span class="status st-${st}">${STATUS_LABEL[st]}</span>
@@ -607,7 +720,7 @@ function viewWords() {
       <input id="word-search" type="search" placeholder="Search Dutch or translation" value="${esc(S.words.q)}" autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false">
     </div>
     <div class="chips">
-      ${chip('all', 'All')}${chip('new', 'New')}${chip('learning', 'Learning')}${chip('known', 'Known')}${chip('starred', '★ Starred')}${chip('hard', 'Tricky')}${chip('de', 'de')}${chip('het', 'het')}
+      ${chip('all', 'All')}${f === 'spell' || flaggedCards().length ? chip('spell', '⚠ Spelling') : ''}${chip('new', 'New')}${chip('learning', 'Learning')}${chip('known', 'Known')}${chip('starred', '★ Starred')}${chip('hard', 'Tricky')}${chip('de', 'de')}${chip('het', 'het')}
     </div>
     <div class="sortbar">
       <select id="word-sort" aria-label="Sort">
@@ -632,6 +745,7 @@ function renderWordList() {
     if (f === 'learning') return st === 'learning' || st === 'review';
     if (f === 'known') return st === 'known';
     if (f === 'starred') return c.starred;
+    if (f === 'spell') return isFlagged(c.spell);
     if (f === 'hard') { const s = srsOf(c, 'nl'); return s && (s.lapses >= 2 || s.d >= 7.5); }
     if (f === 'de' || f === 'het') return c.article === f;
     return true;
@@ -798,7 +912,7 @@ function viewSettings() {
       <button class="set-row link-row danger" data-action="reset-all"><div><b>${icon('trash', 18)} Delete all data</b><span>Removes every word and all progress</span></div></button>
     </div>
 
-    <p class="credits">Translations by Google Translate &amp; MyMemory · Dictionary data from Wiktionary (CC BY-SA) · Example sentences from Tatoeba (CC BY 2.0 FR) · Scheduling by FSRS.<br>Succes met je inburgering! 🇳🇱</p>
+    <p class="credits">Translations by Google Translate &amp; MyMemory · Dictionary data from Wiktionary (CC BY-SA) · Example sentences from Tatoeba (CC BY 2.0 FR) · Spelling check by LanguageTool · Scheduling by FSRS.<br>Succes met je inburgering! 🇳🇱</p>
   `;
 }
 
@@ -922,7 +1036,13 @@ function trOutHtml() {
   const tl = t.outLang;
   const dutch = t.src === 'nl' ? t.text : t.out;
   const words = [...new Set((dutch.match(/[\p{L}][\p{L}'’-]*/gu) || []).map((w) => w.toLowerCase()))].slice(0, 40);
-  return `
+  const spell = isFlagged(t.spell) ? `
+    <div class="spell-box" role="alert">
+      <div class="spell-title">${icon('info', 18)}<b>${t.spell.suggestions.length ? 'Did you mean:' : 'Please check the spelling'}</b></div>
+      ${t.spell.suggestions.length ? `<div class="spell-options col">${t.spell.suggestions.map((s) => `<button class="spell-option" data-action="tr-fix" data-s="${esc(s)}"><b lang="nl">${esc(s)}</b></button>`).join('')}</div>` : ''}
+      <p>There may be a spelling mistake, so the translation below could be wrong.</p>
+    </div>` : '';
+  return `${spell}
     <div class="tr-card tr-result ${t.loading ? 'is-loading' : ''}">
       <div class="tr-out-text" lang="${tl}" ${dirAttr(tl)}>${esc(t.out)}</div>
       ${t.out2 ? `<div class="tr-out2" lang="${t.out2Lang}" ${dirAttr(t.out2Lang)}>${esc(t.out2)}</div>` : ''}
@@ -946,6 +1066,8 @@ function renderTrOut() {
 let trT = 0;
 function onTrInput() {
   S.tr.text = $('#tr-input').value;
+  S.tr.spell = null;
+  S.tr.seq++; // ignore answers for the previous text
   clearTimeout(trT);
   if (!S.tr.text.trim()) { S.tr.out = ''; S.tr.out2 = ''; S.tr.err = ''; S.tr.loading = false; renderTrOut(); return; }
   S.tr.loading = true;
@@ -960,12 +1082,16 @@ async function runTranslate() {
   if (!q) return;
   const tl = trTarget(), l2 = trSecond();
   t.loading = true;
+  t.spell = null;
+  let hint = '';
   try {
-    const [main, second] = await Promise.all([
-      translateText(q, t.src, tl, S.tr.micLang || S.settings.lang),
+    const [full, second] = await Promise.all([
+      translateFull(q, t.src, tl, S.tr.micLang || S.settings.lang),
       l2 ? translateText(q, t.src, l2).catch(() => '') : Promise.resolve(''),
     ]);
     if (seq !== t.seq) return;
+    const main = full.main;
+    hint = full.hint || '';
     Object.assign(t, { out: main, out2: second, outLang: tl, out2Lang: l2, err: '' });
     addTrHistory({ src: t.src, tl, text: q, out: main, out2: second });
   } catch {
@@ -974,6 +1100,15 @@ async function runTranslate() {
     t.err = navigator.onLine ? 'Could not translate right now — try again in a moment.' : 'You’re offline — translating needs an internet connection.';
   }
   t.loading = false;
+  if (S.tab === 'translate') renderTrOut();
+  if (t.src !== 'nl' || t.err) return;
+  // Whole sentences rely on Google's correction (it handles names well); short texts get the full check
+  const short = q.split(/\s+/).length <= 3;
+  const v = short
+    ? await checkSpelling({ text: q, hint, known: false })
+    : { status: hint && norm(hint) !== norm(q) ? 'maybe' : 'ok', suggestions: hint ? [hint] : [] };
+  if (seq !== t.seq || !isFlagged(v)) return;
+  t.spell = v;
   if (S.tab === 'translate') renderTrOut();
 }
 
@@ -1132,6 +1267,8 @@ function onAddInput() {
   const a = S.add; if (!a) return;
   a.input = $('#add-input').value;
   a.translationTouched = false; a.article = null;
+  a.spell = null;
+  a.seq++; // ignore answers that are still on their way for the previous text
   clearTimeout(addT);
   const { word } = parseInput(a.input);
   if (!word) { a.result = null; a.loading = false; renderAddPreview(); return; }
@@ -1160,7 +1297,45 @@ function onAddInput() {
     }
     a.loading = false;
     renderAddPreview();
+    // wait for a pause, so half-typed words aren't flagged
+    await new Promise((res) => setTimeout(res, 450));
+    if (!S.add || seq !== S.add.seq || !navigator.onLine) return;
+    const r = a.result;
+    let v = await checkSpelling({ text: word, hint: r ? r.hint : '', known: !!r && isKnownWord(r.definitions) });
+    if (!S.add || seq !== S.add.seq) return;
+    a.spell = { ...v, for: word };
+    updateAddSpell();
+    if (!isFlagged(v)) return;
+    v = await addMeanings(v);
+    if (!S.add || seq !== S.add.seq) return;
+    a.spell = { ...v, for: word };
+    updateAddSpell();
   }, 380);
+}
+
+const addSpell = (word) => (S.add && S.add.spell && S.add.spell.for === word ? S.add.spell : null);
+
+function addSpellHtml(word) {
+  const v = addSpell(word);
+  if (isFlagged(v)) return spellBox(word, v, (s) => `data-action="add-fix" data-s="${esc(s)}"`);
+  if (!v) return navigator.onLine ? '<div class="spell-line">Checking the spelling…</div>' : '<div class="spell-line">The spelling will be checked when you’re back online</div>';
+  if (v.status === 'ok') return `<div class="spell-line good">${icon('check', 14)} Spelling looks right</div>`;
+  return '<div class="spell-line">Couldn’t check the spelling now. It will be checked later</div>';
+}
+
+function addButtonHtml(word, label) {
+  return isFlagged(addSpell(word))
+    ? `<button id="add-save" class="btn btn-soft btn-block" data-action="save-word" data-force="1">Keep “${esc(word)}” and add</button>`
+    : `<button id="add-save" class="btn btn-primary btn-block" data-action="save-word">${icon('plus', 18)} ${label}</button>`;
+}
+
+// Updates only the spelling parts, so it never interrupts typing in the other fields
+function updateAddSpell() {
+  const box = $('#add-spell'), btn = $('#add-save');
+  if (!box || !btn || !S.add) return;
+  const { word } = parseInput(S.add.input);
+  box.innerHTML = addSpellHtml(word);
+  btn.outerHTML = addButtonHtml(word, S.add.result ? 'Add to my words' : `Add “${esc(word)}”`);
 }
 
 function renderAddPreview() {
@@ -1180,12 +1355,12 @@ function renderAddPreview() {
   }
   if (!r) {
     const msg = a.error === 'offline' ? `${icon('wifiOff', 16)} You're offline — the translation will be fetched automatically later.` : `Couldn't find a translation automatically. You can type one, or save it and we'll retry later.`;
-    box.innerHTML = `${dupHtml}<div class="preview">
+    box.innerHTML = `${dupHtml}<div id="add-spell">${addSpellHtml(word)}</div><div class="preview">
         <div class="pv-top">${artSeg}</div>
         <p class="hint warn">${msg}</p>
-        <input id="add-translation" class="pv-input" placeholder="Translation (optional)" value="${esc(a.translation || '')}" ${dirAttr(S.settings.lang)}>
+        <input id="add-translation" class="pv-input" placeholder="Translation (optional)" value="${esc(a.translationTouched ? a.translation : '')}" ${dirAttr(S.settings.lang)}>
       </div>
-      <button class="btn btn-primary btn-block" data-action="save-word">${icon('plus', 18)} Add “${esc(word)}”</button>`;
+      ${addButtonHtml(word, `Add “${esc(word)}”`)}`;
     return;
   }
   const chosen = meaningParts(a.translation).map(norm);
@@ -1193,7 +1368,7 @@ function renderAddPreview() {
   const meta = [r.pos, r.plural ? `mv. ${r.plural}` : ''].filter(Boolean).join(' · ');
   const ex = r.examples[0];
   const def = r.definitions[0];
-  box.innerHTML = `${dupHtml}
+  box.innerHTML = `${dupHtml}<div id="add-spell">${addSpellHtml(word)}</div>
     <div class="preview ${a.loading ? 'is-loading' : ''}">
       <div class="pv-top">
         ${artSeg}
@@ -1209,7 +1384,7 @@ function renderAddPreview() {
       ${ex ? `<div class="pv-ex"><p lang="nl">${highlight(ex.nl, r.word)}</p><p class="muted" ${dirAttr(S.settings.lang)}>${esc(ex.tr)}</p></div>` : ''}
       <details class="pv-note" ${a.note ? 'open' : ''}><summary>Add a note or the sentence where you saw it</summary><div class="note-field"><textarea id="add-note" rows="2" lang="nl" placeholder="e.g. Ik heb een afspraak bij de gemeente.">${esc(a.note)}</textarea><button type="button" class="icon-btn mic" data-action="dictate" data-target="add-note" aria-label="Say the sentence">${icon('mic', 20)}</button></div></details>
     </div>
-    <button class="btn btn-primary btn-block" data-action="save-word">${icon('plus', 18)} Add to my words</button>`;
+    ${addButtonHtml(word, 'Add to my words')}`;
 }
 
 // A translation can hold several meanings separated by commas: "municipality, town"
@@ -1227,16 +1402,24 @@ function highlight(sentence, word) {
   try { return s.replace(new RegExp(`(${w}\\w*)`, 'i'), '<mark>$1</mark>'); } catch { return s; }
 }
 
-async function saveWord() {
+async function saveWord(force = false) {
   const a = S.add; if (!a) return;
   a.input = $('#add-input').value;
   const { word, article: typedArt } = parseInput(a.input);
   if (!word) { $('#add-input').focus(); return; }
+  const verdict = addSpell(word);
+  if (isFlagged(verdict) && !force) { // Enter never saves a doubtful word: choose a suggestion or keep it
+    const box = $('.spell-box');
+    if (box) { box.scrollIntoView({ block: 'nearest' }); box.classList.remove('shake'); box.getBoundingClientRect(); box.classList.add('shake'); }
+    vibrate([20, 30, 20]);
+    return;
+  }
   const tInput = $('#add-translation');
   const noteEl = $('#add-note');
-  const translation = tInput ? tInput.value.trim() : '';
   const note = noteEl ? noteEl.value.trim() : a.note;
-  const r = a.result && norm(a.result.word) === norm(word) ? a.result : null;
+  const r = a.result && a.result.word === word ? a.result : null;
+  // while a new word is still loading, this field can hold the previous word's translation
+  const translation = tInput && (r || a.translationTouched) ? tInput.value.trim() : '';
   const art = a.article !== null ? a.article : (r ? r.article : typedArt);
   const c = makeCard({ word, article: art, translation: '', note });
   if (r) {
@@ -1247,9 +1430,11 @@ async function saveWord() {
   } else if (translation) {
     c.translation = translation; c.userEdited = true; c.status = 'pending'; // still fetch extras
   }
+  if (isFlagged(verdict)) c.spell = { status: 'kept', suggestions: [] };
+  else if (verdict && verdict.status === 'ok') c.spell = { status: 'ok', suggestions: [] };
   // reset for the next word right away (before any await) — keep sheet open for rapid entry
   clearTimeout(addT);
-  S.add = { ...S.add, input: '', result: null, loading: false, error: '', translation: '', extra: '', note: '', article: null, seq: a.seq + 1 };
+  S.add = { ...S.add, input: '', result: null, loading: false, error: '', translation: '', translationTouched: false, extra: '', note: '', article: null, spell: null, seq: a.seq + 1 };
   const inp = $('#add-input'); inp.value = ''; inp.focus();
   renderAddPreview();
   S.cards.set(c.id, c);
@@ -1258,7 +1443,7 @@ async function saveWord() {
   toast(`Added <b>${esc(word)}</b>`, { action: 'Undo', onAction: async () => { S.cards.delete(c.id); await db.deleteCard(c.id); today().a = Math.max(0, today().a - 1); saveStats(); softRefresh(); } });
   await saveCard(c);
   prefetchAudio(c);
-  if (c.status === 'pending' || needsExtra(c)) processPending();
+  processPending(); // fills in anything missing, then checks the spelling if that hasn't happened yet
 }
 
 async function bulkAdd() {
@@ -1308,6 +1493,7 @@ function detailHtml(c) {
       <div class="d-word">${c.article ? `<span class="pv-art a-${c.article === 'het' ? 'het' : c.article === 'de' ? 'de' : 'both'}">${esc(c.article)}</span>` : ''}${esc(c.word)}</div>
       <button class="speak-big" data-action="speak-card" data-id="${c.id}" aria-label="Pronounce">${icon('volume', 24)}</button>
     </div>
+    ${isFlagged(c.spell) ? spellBox(c.word, c.spell, (s) => `data-action="fix-spell" data-id="${c.id}" data-s="${esc(s)}"`, `<button class="link" data-action="keep-spell" data-id="${c.id}">Keep “${esc(c.word)}”, it’s correct</button>`) : ''}
     <div class="d-meta">${[c.pos, c.plural ? `mv. ${c.plural}` : ''].filter(Boolean).map((x) => `<span class="chip static">${esc(x)}</span>`).join('')}</div>
     <div class="d-translation" ${dirAttr(c.lang)}>${c.status === 'pending' && !c.translation ? '<span class="pending"><i class="spinner"></i> Translating…</span>' : esc(c.translation) || '<span class="muted">No translation yet</span>'}</div>
     ${extraHtml(c, 'd-translation2')}
@@ -2034,13 +2220,15 @@ document.addEventListener('click', async (e) => {
       const t = S.tr;
       const newSrc = t.src === 'nl' ? 'auto' : 'nl';
       if (t.out) t.text = t.out; // continue with the result, like Google Translate
-      Object.assign(t, { src: newSrc, out: '', out2: '', err: '' });
+      Object.assign(t, { src: newSrc, out: '', out2: '', err: '', spell: null });
+      t.seq++;
       render(true);
       if (t.text.trim()) { t.loading = true; renderTrOut(); runTranslate(); }
       break;
     }
     case 'tr-clear': {
-      Object.assign(S.tr, { text: '', out: '', out2: '', err: '', loading: false });
+      clearTimeout(trT); S.tr.seq++;
+      Object.assign(S.tr, { text: '', out: '', out2: '', err: '', loading: false, spell: null });
       const i = $('#tr-input'); if (i) { i.value = ''; i.focus(); }
       renderTrOut(); break;
     }
@@ -2075,7 +2263,9 @@ document.addEventListener('click', async (e) => {
     }
     case 'tr-load': {
       const h = S.trHistory[+el.dataset.i]; if (!h) break;
-      Object.assign(S.tr, { src: h.src, text: h.text, out: h.out, out2: h.out2 || '', outLang: h.tl, out2Lang: h.src === 'nl' ? S.settings.lang2 : '', err: '', loading: false });
+      Object.assign(S.tr, { src: h.src, text: h.text, out: h.out, out2: h.out2 || '', outLang: h.tl, out2Lang: h.src === 'nl' ? S.settings.lang2 : '', err: '', loading: false, spell: null });
+      clearTimeout(trT); S.tr.seq++;
+      if (h.src === 'nl') runTranslate(); // also brings back any spelling suggestion
       render(true); $('#view').scrollTop = 0; break;
     }
     case 'tr-mic-lang': { const ml = micLangs(); S.tr.micLang = ml[(ml.indexOf(S.tr.micLang) + 1) % ml.length]; render(true); break; }
@@ -2108,7 +2298,26 @@ document.addEventListener('click', async (e) => {
       toast(added ? `Added “${esc(el.dataset.t)}”` : `Removed “${esc(el.dataset.t)}”`);
       break;
     }
-    case 'save-word': saveWord(); break;
+    case 'save-word': saveWord(el.dataset.force === '1'); break;
+    case 'add-fix': {
+      // keep an article you typed yourself, unless the suggestion is a different word
+      const { article } = parseInput($('#add-input').value);
+      const keep = article && S.add.spell && S.add.spell.status === 'wrong';
+      const noteEl = $('#add-note'); if (noteEl) S.add.note = noteEl.value;
+      $('#add-input').value = (keep ? article + ' ' : '') + el.dataset.s;
+      S.add.result = null;
+      onAddInput(); vibrate(8);
+      break;
+    }
+    case 'fix-spell': fixSpelling(id, el.dataset.s); break;
+    case 'keep-spell': {
+      const c = S.cards.get(id); if (!c) break;
+      c.spell = { status: 'kept', suggestions: [] };
+      await saveCard(c); refreshDetail(); softRefresh(); toast(`Keeping <b>${esc(c.word)}</b>`);
+      break;
+    }
+    case 'show-flagged': showFlagged(); break;
+    case 'tr-fix': $('#tr-input').value = el.dataset.s; onTrInput(); vibrate(8); break;
     case 'speak': speak(el.dataset.text); break;
     case 'speak-card': e.stopPropagation(); { const c = S.cards.get(id); if (c) speakCard(c); } break;
     case 'open-detail': openDetail(id); break;
@@ -2260,10 +2469,24 @@ document.addEventListener('submit', async (e) => {
     const fd = new FormData(f);
     const tr = fd.get('translation').trim();
     if (tr !== c.translation) c.userEdited = true;
-    Object.assign(c, { word: fd.get('word').trim() || c.word, article: fd.get('article'), translation: tr, plural: fd.get('plural').trim(), pos: fd.get('pos').trim(), note: fd.get('note').trim() });
-    if (c.translation) c.status = 'ok';
-    if (fd.has('translation2')) c.translations = { ...(c.translations || {}), [S.settings.lang2]: fd.get('translation2').trim() };
+    const newWord = fd.get('word').trim() || c.word;
+    const before = { plural: c.plural || '', pos: c.pos || '', tr2: (c.translations || {})[S.settings.lang2] || '' };
+    const typed = { plural: fd.get('plural').trim(), pos: fd.get('pos').trim(), tr2: fd.has('translation2') ? fd.get('translation2').trim() : before.tr2 };
+    Object.assign(c, { article: fd.get('article'), translation: tr, note: fd.get('note').trim() });
+    if (newWord !== c.word) {
+      // the word changed: look it up again, keeping only what you changed yourself
+      resetLookup(c);
+      c.word = newWord; delete c.spell;
+      if (typed.plural !== before.plural) c.plural = typed.plural;
+      if (typed.pos !== before.pos) c.pos = typed.pos;
+      if (typed.tr2 !== before.tr2) c.translations = { [S.settings.lang2]: typed.tr2 };
+    } else {
+      Object.assign(c, { plural: typed.plural, pos: typed.pos });
+      if (c.translation) c.status = 'ok';
+      if (fd.has('translation2')) c.translations = { ...(c.translations || {}), [S.settings.lang2]: typed.tr2 };
+    }
     await saveCard(c);
+    processPending();
     toast('Saved');
     if (S.session) { closeSheet(); return; } // edited during a review: back to the card
     $('#sheet-body').innerHTML = detailHtml(c);

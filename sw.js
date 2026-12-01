@@ -1,5 +1,5 @@
 // Woordje service worker — app shell works fully offline.
-const CACHE = 'woordje-v1.5.0';
+const CACHE = 'woordje-v1.6.0';
 const SHELL = [
   './',
   './index.html',
@@ -8,6 +8,7 @@ const SHELL = [
   './js/db.js',
   './js/fsrs.js',
   './js/lookup.js',
+  './js/spell.js',
   './js/starter.js',
   './js/icons.js',
   './manifest.webmanifest',

@@ -57,7 +57,7 @@ export function parseInput(raw) {
 async function googleTranslate(q, tl, sl = 'nl') {
   const url =
     'https://translate.googleapis.com/translate_a/single?client=gtx&sl=' + encodeURIComponent(sl) + '&tl=' +
-    encodeURIComponent(tl) + '&dt=t&dt=bd&dj=1&q=' + encodeURIComponent(q);
+    encodeURIComponent(tl) + '&dt=t&dt=bd&dt=qca&dj=1&q=' + encodeURIComponent(q);
   const j = await getJSON(url);
   const main = (j.sentences || []).map((s) => s.trans || '').join('').trim();
   const alts = (j.dict || []).map((d) => ({
@@ -65,7 +65,8 @@ async function googleTranslate(q, tl, sl = 'nl') {
     terms: (d.terms || []).slice(0, 6),
   }));
   if (!main) throw new Error('empty');
-  return { main, alts };
+  // Google may have translated a corrected spelling: keep it so the app can say so
+  return { main, alts, hint: (j.spell && j.spell.spell_res) || '' };
 }
 
 async function myMemory(q, tl, sl = 'nl') {
@@ -95,7 +96,7 @@ export async function translate(q, tl = 'en', sl = 'nl') {
   if (g && !suspicious) return g;
   try {
     const m = await myMemory(q, tl, sl);
-    if (g) m.alts = [...m.alts, ...g.alts];
+    if (g) { m.alts = [...m.alts, ...g.alts]; m.hint = g.hint; }
     return m;
   } catch (e) {
     if (g) return g;
@@ -251,6 +252,7 @@ export async function lookup(raw, tl = 'en') {
     plural: (w && w.plural) || '',
     pos,
     translation: main,
+    hint: tr.value.hint ? parseInput(tr.value.hint).word : '',
     alts: tr.value.alts,
     definitions: (w && w.definitions) || [],
     examples: ex.status === 'fulfilled' ? ex.value : [],
@@ -259,10 +261,15 @@ export async function lookup(raw, tl = 'en') {
 
 /** Free-text translation (sentences) in any direction, e.g. nl -> en or fa -> nl. */
 export async function translateText(q, sl, tl, hint = 'en') {
+  return (await translateFull(q, sl, tl, hint)).main;
+}
+
+/** Same, but also returns Google's spelling correction: { main, hint }. */
+export async function translateFull(q, sl, tl, hint = 'en') {
   // sl may be 'auto': Google detects the language; MyMemory needs a real code, so use the hint
   const mm = () => myMemory(q, tl, sl === 'auto' ? hint : sl);
   let g = null;
   try { g = await googleTranslate(q, tl, sl); } catch {}
-  if (g && !(NON_LATIN.has(tl) && /^[\x00-\x7F]+$/.test(g.main))) return g.main;
-  try { return (await mm()).main; } catch (e) { if (g) return g.main; throw e; }
+  if (g && !(NON_LATIN.has(tl) && /^[\x00-\x7F]+$/.test(g.main))) return g;
+  try { return { ...(await mm()), hint: g ? g.hint : '' }; } catch (e) { if (g) return g; throw e; }
 }

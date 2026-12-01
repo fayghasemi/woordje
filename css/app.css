@@ -594,6 +594,26 @@ a.btn { text-decoration: none; }
 .note-field .icon-btn { margin-top: 8px; background: var(--surface-2); }
 .note-field .icon-btn.listening { background: var(--again); }
 
+/* spelling */
+.spell-box { background: var(--hard-soft); border: 1.5px solid var(--hard); border-radius: 16px; padding: 12px 14px; display: flex; flex-direction: column; gap: 8px; font-size: 14px; color: var(--text); animation: fadeUp .25s ease both; }
+.spell-box.shake { animation: shake .4s; }
+.spell-title { display: flex; gap: 8px; align-items: flex-start; font-size: 15.5px; line-height: 1.3; overflow-wrap: anywhere; }
+.spell-title .ic { color: var(--hard); margin-top: 1px; }
+.spell-options { display: flex; flex-wrap: wrap; gap: 8px; }
+.spell-options.col { flex-direction: column; }
+.spell-option { display: flex; flex-direction: column; align-items: flex-start; text-align: left; min-height: 44px; justify-content: center; padding: 7px 14px; border-radius: 12px; background: var(--surface); border: 1px solid var(--line-strong); overflow-wrap: anywhere; }
+.spell-option b { color: var(--brand); font-size: 16px; }
+.spell-option span { font-size: 12.5px; color: var(--muted); }
+.spell-option:active { transform: scale(.97); }
+.spell-box .link { align-self: flex-start; padding: 6px 0; text-align: left; }
+.spell-line { display: flex; align-items: center; gap: 5px; font-size: 13px; color: var(--muted); padding: 0 4px; }
+.spell-line.good { color: var(--good); font-weight: 650; }
+.row-spell { font-size: 13px; font-weight: 650; color: var(--hard); margin-top: 3px; overflow-wrap: anywhere; }
+.notice-warn { background: var(--hard-soft); border-color: transparent; }
+.notice-warn > .ic:first-child { color: var(--hard); }
+.detail-hero + .spell-box { margin-top: 12px; }
+#tr-out .spell-box { margin-bottom: 12px; }
+
 /* multiple meanings */
 .alt-label { font-size: 12px; font-weight: 700; color: var(--muted); text-transform: uppercase; letter-spacing: .05em; margin-bottom: -4px; }
 .alt-chips .chip.on { background: var(--brand); border-color: var(--brand); color: #fff; }

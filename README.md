@@ -7,6 +7,7 @@ You type a word, and the app fills in the rest by itself.
 - **One-step adding**: type a word and press Enter. The translation, **de/het**, plural, part of speech, dictionary
   meanings and real example sentences are fetched automatically. You can keep typing the next word right away.
   You can also paste a whole list ("Many"), or on Android share a word from any app straight into Woordje.
+- **Spelling check**: misspelled words are never added silently. The app warns you and suggests the correct word.
 - **Smart reviews (FSRS-5)**: the same scheduling algorithm modern Anki uses. It shows each word just before you would forget it.
 - **Card types**: Dutch → your language (always on), your language → Dutch (with typed answers), and Listening.
 - **Drills that don't affect your schedule**: *de of het?* game, Tricky words, Spelling, Listening and Shuffle.
@@ -17,7 +18,7 @@ You type a word, and the app fills in the rest by itself.
 - Your data stays **on your phone** (IndexedDB). Turn on **Settings → Automatic backup**: every change is copied to a private gist in your GitHub account, and restored automatically if the phone loses its data.
 
 ## Free services used (no keys, no accounts)
-Google Translate (public endpoint) with MyMemory as the fallback, Wiktionary (CC BY-SA) and Tatoeba (CC BY 2.0 FR).
+Google Translate (public endpoint) with MyMemory as the fallback, Wiktionary (CC BY-SA), Tatoeba (CC BY 2.0 FR) and LanguageTool (spelling check).
 
 ## Put it on your phone
 The app is a static website. It has to be served over **HTTPS** before a phone can install it.
